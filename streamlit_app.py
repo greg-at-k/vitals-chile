@@ -10,6 +10,16 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parent
 st.set_page_config(page_title='Vitals Chile',page_icon='🇨🇱',layout='wide')
 
+ASSIGNMENT_METADATA = {
+    'gdp': 'Quarterly · year-over-year % change in real GDP · Banco Central de Chile',
+    'inflation': 'Monthly · year-over-year % change in headline CPI · BCCh analytic series from INE data',
+    'policy_rate': 'Daily · % per year · Banco Central de Chile',
+    'general_government_balance': 'Quarterly · % of GDP · DIPRES and Banco Central de Chile',
+    'general_government_debt': 'Quarterly · % of GDP · DIPRES and Banco Central de Chile',
+    'copper': 'Monthly average · US dollars per pound · Banco Central de Chile (LME settlement)',
+    'fx': 'Monthly · Chilean pesos per US dollar · IMF exchange rates and CPI',
+}
+
 
 @st.cache_data(ttl=300)
 def load_data():
@@ -28,8 +38,12 @@ def observation(date, quarterly=False, monthly=False):
     return f'Q{d.quarter} {d.year}' if quarterly else d.strftime('%b %Y' if monthly else '%d %b %Y')
 
 
+assignment = st.query_params.get('view') == 'assignment'
 st.title('Vitals Chile')
-st.caption('Chile economic dashboard')
+if assignment:
+    st.write('How is Chile’s economy performing across growth, inflation, fiscal health and external markets?')
+else:
+    st.caption('Chile economic dashboard · [Open the seven-indicator assignment view](?view=assignment)')
 if st.button('Reload published data',help='Read the latest saved dataset from GitHub. This does not request new data from statistical agencies.'):
     load_data.clear()
 data,fallback = load_data()
@@ -41,7 +55,8 @@ for col,card in zip(st.columns(4),data['cards']):
         st.metric(card['title'],f"{card['value']:,.1f}"+(' CLP/USD' if card['format']=='clp' else '%'))
         st.caption(observation(card['date'],quarterly=card['title']=='GDP growth',monthly=card['title']=='Headline inflation'))
 
-section = st.radio('Section',['Economy','Rates and risk','Public finances','External sector','Sources'],horizontal=True)
+if not assignment:
+    section = st.radio('Section',['Economy','Rates and risk','Public finances','External sector','Sources'],horizontal=True)
 window = st.selectbox('Viewing window',['Since 2010','Last 10 years','Last 5 years','Full available history'])
 latest = pd.Timestamp(max(c['date'] for c in data['cards']))
 cutoff = pd.Timestamp('2010-01-01') if window == 'Since 2010' else latest-pd.DateOffset(years=10 if window=='Last 10 years' else 5) if window!='Full available history' else pd.Timestamp('1900-01-01')
@@ -53,13 +68,27 @@ def chart(key):
     spec = config['spec']
     frame = pd.DataFrame(config['rows'],columns=config['columns'])
     curve = key == 'curve'
-    st.subheader(config['title'])
+    title = 'Headline inflation' if assignment and key == 'inflation' else config['title']
+    st.subheader(title)
     x = spec['x']
+    y_fields = spec['y'] if isinstance(spec['y'], list) else [spec['y']]
+    if assignment and key == 'inflation':
+        y_fields = ['Headline']
+        frame = frame[[x, 'Headline']]
     if not curve:
         frame[x] = pd.to_datetime(frame[x])
-        valid = frame[spec['y']].notna().any(axis=1) if isinstance(spec['y'],list) else frame[spec['y']].notna()
-        date = frame.loc[valid,x].max()
-        st.caption(item['metadata']+' | Latest observation: '+observation(date,quarterly=key in ['gdp','general_government_balance','general_government_debt'],monthly=key not in ['policy_rate','inflation_compensation_5y']))
+        if key == 'fx':
+            dates = [f'{field} {observation(frame.loc[frame[field].notna(), x].max(), monthly=True)}' for field in y_fields]
+            observed = ' / '.join(dates)
+        else:
+            date = frame.loc[frame[y_fields].notna().any(axis=1), x].max()
+            observed = observation(
+                date,
+                quarterly=key in ('gdp', 'general_government_balance', 'general_government_debt'),
+                monthly=key not in ('policy_rate', 'inflation_compensation_5y'),
+            )
+        metadata = ASSIGNMENT_METADATA[key] if assignment else item['metadata']
+        st.caption(f'{metadata} · Latest observation: {observed}')
         frame = frame[frame[x]>=cutoff]
     else:
         st.caption('BCCh BCP/BTP | percent per year | Daily | '+observation(data['curve_date']))
@@ -67,9 +96,11 @@ def chart(key):
     if spec.get('series'):
         groups = [(name,part,spec['y']) for name,part in frame.groupby(spec['series'])]
     else:
-        groups = [(name,frame,name) for name in (spec['y'] if isinstance(spec['y'],list) else [spec['y']])]
+        groups = [(name,frame,name) for name in y_fields]
     for i,(label,part,y) in enumerate(groups):
-        label = label if label != 'value' else config['title']
+        label = label if label != 'value' else title
+        if key == 'policy_rate':
+            part = part.dropna(subset=[y])
         if key in ['trade','general_government_balance']:
             fig.add_bar(x=part[x],y=part[y],name=label,marker_color='#a96036')
         else:
@@ -86,9 +117,13 @@ def chart(key):
         st.caption(f"10-year minus 2-year spread: {data['curve_spread_bps']:+.0f} basis points")
     if key == 'fx':
         b = data['benchmark']
-        st.caption(f"Implied rate holds the bilateral real rate at its {b['start']}–{b['end']} average ({b['valid_months']} valid months). Both lines use CLP per USD.")
-    if key.startswith('general_government'):
-        st.caption('General government; trailing-year GDP denominator. Ratios are calculated from DIPRES amounts distributed by BCCh. Original-release comparisons remain pending.')
+        st.caption(f"A higher quote means a weaker peso. The implied line holds the bilateral real rate at its 30-year average ({b['start']} to {b['end']}, {b['valid_months']} valid months).")
+    fiscal_methods = {
+        'general_government_balance': 'Sum of the last four quarters’ net lending or borrowing divided by GDP over those quarters.',
+        'general_government_debt': 'Quarter-end gross debt divided by GDP over the last four quarters.',
+    }
+    if key in fiscal_methods:
+        st.caption(fiscal_methods[key])
     if key == 'inflation_compensation_5y':
         st.caption('Bond inflation compensation includes inflation expectations and risk/liquidity premiums.')
     with st.expander('Values and method'):
@@ -96,7 +131,20 @@ def chart(key):
         st.download_button('Download chart CSV',frame.to_csv(index=False),key+'.csv','text/csv',key='download-'+key)
 
 
-if section == 'Economy':
+if assignment:
+    for row in [
+        ('gdp', 'inflation', 'policy_rate'),
+        ('general_government_balance', 'general_government_debt'),
+        ('copper', 'fx'),
+    ]:
+        for column, key in zip(st.columns(len(row)), row):
+            with column:
+                chart(key)
+    st.markdown(
+        '[Verification and prompt](https://github.com/greg-at-k/vitals-chile/blob/main/docs/submission.md)'
+        ' · [Refresh history](https://github.com/greg-at-k/vitals-chile/actions/workflows/refresh.yml)'
+    )
+elif section == 'Economy':
     left,right = st.columns(2)
     with left: chart('gdp')
     with right: chart('inflation')
@@ -129,5 +177,5 @@ else:
     st.download_button('Download complete dataset',json.dumps(data,allow_nan=False),'vitals-chile.json','application/json')
     st.markdown((ROOT/'docs/data-catalog.md').read_text(encoding='utf-8'))
     st.subheader('Verification status')
-    st.warning('Trade workbook comparisons and calculation tests are available. Original-release spot checks for every series are not yet complete. Sovereign risk is unavailable.')
+    st.markdown('[Original-source checks for the seven assignment indicators](https://github.com/greg-at-k/vitals-chile/blob/main/docs/submission-verification.md).')
     st.json(json.loads((ROOT/'research/results/trade-source-check.json').read_text(encoding='utf-8')))
